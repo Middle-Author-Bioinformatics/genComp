@@ -1,6 +1,7 @@
 """Checks with known sequence/coordinate answers; no downloaded genome data."""
 
 import contextlib
+import csv
 import gzip
 import io
 import json
@@ -44,7 +45,7 @@ class CoordinateTests(unittest.TestCase):
         alignments = [gc.Alignment(301, 500, 200, 1, 99, "r_1", "q_1"),
                       gc.Alignment(1, 300, 1, 300, 99, "r_1", "q_2"),
                       gc.Alignment(501, 900, 1, 400, 99, "r_1", "q_4")]
-        layout, placements = gc.place_contigs(ref, qry, alignments)
+        _, layout, placements = gc.place_contigs(ref, qry, alignments)
         self.assertEqual(list(layout), ["q_2", "q_1", "q_4", "q_3"])
         self.assertEqual(layout["q_1"], (300, 200, True))
         self.assertEqual(placements["q_3"][-1], "unmapped")
@@ -55,7 +56,7 @@ class CoordinateTests(unittest.TestCase):
         qry = genome("q", "qry", [1000])
         repeats = [gc.Alignment(1, 200, 1, 200, 99, "r_1", "q_1")] * 10
         longer = gc.Alignment(1, 600, 1, 600, 99, "r_2", "q_1")
-        _, placements = gc.place_contigs(ref, qry, repeats + [longer])
+        _, _, placements = gc.place_contigs(ref, qry, repeats + [longer])
         self.assertEqual(placements["q_1"][0], "r_2")
         self.assertEqual(placements["q_1"][3], 600)
         self.assertEqual(gc.union_length([(0, 10), (5, 15), (20, 22)]), 17)
@@ -66,7 +67,7 @@ class CoordinateTests(unittest.TestCase):
         hits = [gc.Alignment(1, 700, 700, 1, 99, "r_1", "q_1")]
         hits += [gc.Alignment(i, i + 9, i, i + 9, 99, "r_1", "q_1")
                  for i in range(701, 801, 10)]
-        layout, _ = gc.place_contigs(ref, qry, hits)
+        _, layout, _ = gc.place_contigs(ref, qry, hits)
         self.assertTrue(layout["q_1"][2])
 
     def test_ambiguous_reference_support(self):
@@ -74,13 +75,133 @@ class CoordinateTests(unittest.TestCase):
         qry = genome("q", "qry", [1000])
         hits = [gc.Alignment(1, 500, 1, 500, 99, "r_1", "q_1"),
                 gc.Alignment(1, 500, 501, 1000, 99, "r_2", "q_1")]
-        _, placements = gc.place_contigs(ref, qry, hits)
+        _, _, placements = gc.place_contigs(ref, qry, hits)
         self.assertEqual(placements["q_1"][-1], "ambiguous")
 
     def test_iupac_reverse_complement(self):
         sequence = "ACGTRYSWKMBDHVN"
         self.assertEqual(sequence.translate(gc.COMPLEMENT)[::-1], "NBDHVKMWSRYACGT")
         self.assertEqual(sequence.translate(gc.COMPLEMENT)[::-1].translate(gc.COMPLEMENT)[::-1], sequence)
+
+
+class JointOrientationTests(unittest.TestCase):
+    def test_reference_first_contig_can_flip_into_continuous_diagonal(self):
+        ref = genome("r", "reference", [500, 500])
+        qry = genome("q", "query", [1000, 100, 100])
+        self.assertIs(gc.choose_reference(ref, qry)[0], ref)
+        hits = [gc.Alignment(1, 500, 500, 1, 99, "r_1", "q_1"),
+                gc.Alignment(1, 500, 501, 1000, 99, "r_2", "q_1")]
+        rl, ql, _ = gc.place_contigs(ref, qry, hits)
+        self.assertTrue(rl["r_1"][2])
+        self.assertFalse(rl["r_2"][2])
+        self.assertFalse(ql["q_1"][2])
+        self.assertEqual(list(rl), ["r_1", "r_2"])
+        for a in hits:
+            self.assertEqual(gc.transform(a.rs, a.re, rl[a.rid]),
+                             gc.transform(a.qs, a.qe, ql[a.qid]))
+
+    def test_reference_and_query_can_both_flip_in_one_pair(self):
+        ref = genome("r", "reference", [800, 400])
+        qry = genome("q", "query", [1000, 200, 100])
+        hits = [gc.Alignment(1, 800, 800, 1, 99, "r_1", "q_1"),
+                gc.Alignment(1, 100, 801, 900, 99, "r_2", "q_1"),
+                gc.Alignment(101, 300, 200, 1, 99, "r_2", "q_2")]
+        rl, ql, _ = gc.place_contigs(ref, qry, hits)
+        self.assertTrue(rl["r_1"][2])
+        self.assertTrue(ql["q_2"][2])
+        for a in hits:
+            x = gc.transform(a.rs, a.re, rl[a.rid])
+            y = gc.transform(a.qs, a.qe, ql[a.qid])
+            self.assertGreater((x[1] - x[0]) * (y[1] - y[0]), 0)
+
+    def test_query_anchors_follow_flipped_reference_coordinates(self):
+        ref = genome("r", "reference", [1000])
+        qry = genome("q", "query", [1200, 100, 100])
+        hits = [gc.Alignment(1, 1000, 1000, 1, 99, "r_1", "q_1"),
+                gc.Alignment(1, 100, 1, 100, 99, "r_1", "q_2"),
+                gc.Alignment(901, 1000, 1, 100, 99, "r_1", "q_3")]
+        rl, ql, placements = gc.place_contigs(ref, qry, hits)
+        self.assertTrue(rl["r_1"][2])
+        self.assertLess(list(ql).index("q_3"), list(ql).index("q_2"))
+        self.assertEqual(placements["q_3"][1], 50.5)
+        self.assertEqual(placements["q_2"][1], 950.5)
+
+    def test_internal_inversion_is_preserved(self):
+        ref, qry = genome("r", "reference", [1000]), genome("q", "query", [1000])
+        hits = [gc.Alignment(1, 700, 1, 700, 99, "r_1", "q_1"),
+                gc.Alignment(701, 1000, 1000, 701, 99, "r_1", "q_1")]
+        rl, ql, _ = gc.place_contigs(ref, qry, hits)
+        signs = []
+        for a in hits:
+            x, y = gc.transform(a.rs, a.re, rl[a.rid]), gc.transform(a.qs, a.qe, ql[a.qid])
+            signs.append((x[1] - x[0]) * (y[1] - y[0]) > 0)
+        self.assertEqual(signs, [True, False])
+
+    def test_conflicting_cycle_keeps_stronger_support_and_is_deterministic(self):
+        ref, qry = genome("r", "reference", [1000, 1000]), genome("q", "query", [1000, 1000])
+        hits = [gc.Alignment(1, 400, 1, 400, 99, "r_1", "q_1"),
+                gc.Alignment(401, 750, 1, 350, 99, "r_1", "q_2"),
+                gc.Alignment(1, 300, 401, 700, 99, "r_2", "q_1"),
+                gc.Alignment(301, 400, 450, 351, 99, "r_2", "q_2")]
+        rflips, qflips = gc.joint_orientations(ref, qry, hits)
+        self.assertFalse(any(rflips.values()))
+        self.assertFalse(any(qflips.values()))
+        self.assertEqual((rflips, qflips), gc.joint_orientations(ref, qry, list(reversed(hits))))
+
+    def test_original_view_and_mirrored_cells_use_correct_coordinates(self):
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        import numpy as np
+        ref = genome("r", "reference", [500, 500])
+        qry = genome("q", "query", [1000, 100, 100])
+        hits = [gc.Alignment(1, 500, 500, 1, 99, "r_1", "q_1"),
+                gc.Alignment(1, 500, 501, 1000, 99, "r_2", "q_1")]
+        rl, ql, _ = gc.place_contigs(ref, qry, hits)
+        pair = {"reference": ref, "query": qry, "alignments": hits,
+                "reference_layout": rl, "layout": ql}
+        fig, axes = plt.subplots(1, 3)
+        gc.draw_pair(axes[0], pair, reordered=False)
+        gc.draw_pair(axes[1], pair, reordered=True)
+        gc.draw_pair(axes[2], pair, reordered=True, transpose=True)
+        original_reverse = axes[0].collections[1].get_segments()
+        np.testing.assert_array_equal(original_reverse[0], [[0, 500], [500, 0]])
+        self.assertEqual(len(axes[1].collections[1].get_segments()), 0)
+        for ordinary, mirrored in zip(axes[1].collections[0].get_segments(),
+                                      axes[2].collections[0].get_segments()):
+            np.testing.assert_array_equal(mirrored, ordinary[:, ::-1])
+        plt.close(fig)
+
+    def test_cached_pair_exports_reference_flips_without_changing_alignments(self):
+        ref = genome("r", "reference", [500, 500])
+        ref.contigs[0].sequence = "ACGTT" * 100
+        ref.contigs[1].sequence = "CGTAA" * 100
+        qry = genome("q", "query", [1000, 100, 100])
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary)
+            folder = out / "nucmer" / "r__q"
+            folder.mkdir(parents=True)
+            (folder / "alignment.delta").write_text("original raw delta\n")
+            (folder / "filtered.delta").write_text("original filtered delta\n")
+            (folder / "coords.tsv").write_text(
+                "1\t500\t500\t1\t500\t500\t99\tr_1\tq_1\n"
+                "1\t500\t501\t1000\t500\t500\t99\tr_2\tq_1\n")
+            files = ["alignment.delta", "filtered.delta", "coords.tsv"]
+            original = {name: (folder / name).read_bytes() for name in files}
+            gc.mark_done(folder, "signature", files)
+            with patch.object(gc, "command") as external:
+                pair = gc.run_pair(ref, qry, out, {}, None, "signature", False)
+                external.assert_not_called()
+            reoriented = gc.read_fasta(folder / "reference_reoriented.fna", "x")
+            self.assertEqual(reoriented[0].sequence, "AACGT" * 100)
+            self.assertEqual(reoriented[1].sequence, "CGTAA" * 100)
+            self.assertEqual(ref.contigs[0].sequence, "ACGTT" * 100)
+            with (folder / "reference_contig_order.tsv").open() as handle:
+                rows = list(csv.DictReader(handle, delimiter="\t"))
+            self.assertEqual([row["strand"] for row in rows], ["-", "+"])
+            self.assertEqual(pair["summary"][-2:], [1, 0])
+            for name in files:
+                self.assertEqual((folder / name).read_bytes(), original[name])
 
 
 class InputAndAniTests(unittest.TestCase):
@@ -214,8 +335,23 @@ class WorkflowTests(unittest.TestCase):
                 gc.main(argv)
                 self.assertEqual(log.read_text().count("nucmer\n"), 3)
                 before = log.read_text()
+                original_matrix = (out / "nucmer_matrix_original.png").read_bytes()
+                # Recreate the version-1.0.0 manifest/cache format and upgrade it.
+                saved = json.loads((out / "run.json").read_text())
+                legacy = {key: saved[key] for key in ("tools", "versions", "analysis", "inputs")}
+                legacy["script_version"] = "1.0.0"
+                legacy_signature = gc.hashlib.sha256(json.dumps(legacy, sort_keys=True).encode()).hexdigest()
+                gc.write_json(out / "run.json", {**saved, **legacy, "signature": legacy_signature})
+                for marker in out.rglob("alignment.done.json"):
+                    data = json.loads(marker.read_text())
+                    data["signature"] = legacy_signature
+                    gc.write_json(marker, data)
                 gc.main(argv + ["--resume"])
                 self.assertEqual(log.read_text(), before)
+                self.assertEqual((out / "nucmer_matrix_original.png").read_bytes(), original_matrix)
+                updated = json.loads((out / "run.json").read_text())
+                self.assertEqual(updated["script_version"], gc.VERSION)
+                self.assertEqual(updated["signature"], legacy_signature)
                 (inputs / "C ROWS & unrelated.fna").write_text(">c\n" + "GGCA" * 2500 + "\n")
                 with self.assertRaisesRegex(ValueError, "changed"):
                     gc.main(argv + ["--resume"])

@@ -22,7 +22,8 @@ import subprocess
 import sys
 import textwrap
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
+COMPATIBLE_ALIGNMENT_VERSIONS = {"1.0.0", VERSION}
 DNA = set("ACGTRYSWKMBDHVN")
 COMPLEMENT = str.maketrans("ACGTRYSWKMBDHVN", "TGCAYRSWMKVHDBN")
 FORWARD, REVERSE = "#0072B2", "#D55E00"
@@ -200,12 +201,93 @@ def make_layout(genome, order=None, flips=None):
     return result
 
 
+def joint_orientations(reference, query, alignments):
+    """Orient whole contigs on both axes using weighted alignment constraints.
+
+    Strongest constraints seed a spanning forest. Single-contig flips then
+    improve total support until stable. Each connected component keeps its
+    longest contig in its original orientation to fix the arbitrary global
+    strand. Conflicting blocks, including internal inversions, remain visible.
+    """
+    lengths = {(side, c.uid): len(c.sequence)
+               for side, genome in (("reference", reference), ("query", query))
+               for c in genome.contigs}
+    groups = defaultdict(list)
+    for a in alignments:
+        groups[a.rid, a.qid].append(a)
+    edges = []
+    for (rid, qid), hits in groups.items():
+        support = []
+        for forward in (True, False):
+            selected = [a for a in hits if a.forward == forward]
+            # Count overlapping hits once on each sequence, including repeats.
+            rbp = union_length((min(a.rs, a.re) - 1, max(a.rs, a.re)) for a in selected)
+            qbp = union_length(a.qinterval for a in selected)
+            support.append(min(rbp, qbp))
+        weight = support[0] - support[1]
+        if weight:
+            edges.append((("reference", rid), ("query", qid), weight))
+
+    parent = {node: node for node in lengths}
+
+    def find(node):
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    forest, neighbors = defaultdict(list), defaultdict(list)
+    for u, v, weight in sorted(edges, key=lambda edge: (-abs(edge[2]), edge[0], edge[1])):
+        neighbors[u].append((v, weight))
+        neighbors[v].append((u, weight))
+        root_u, root_v = find(u), find(v)
+        if root_u != root_v:
+            parent[root_v] = root_u
+            forest[u].append((v, weight < 0))
+            forest[v].append((u, weight < 0))
+
+    # A query contig can be the longest, even when the reference has fewer contigs.
+    # Ties prefer the reference, followed by input contig order.
+    nodes = sorted(lengths, key=lambda node: (-lengths[node], node[0] != "reference", node[1]))
+    flips, anchors = {}, set()
+    for root in nodes:
+        if root in flips:
+            continue
+        anchors.add(root)
+        flips[root] = False
+        stack = [root]
+        while stack:
+            u = stack.pop()
+            for v, opposite in forest[u]:
+                if v not in flips:
+                    flips[v] = flips[u] != opposite
+                    stack.append(v)
+    # Every accepted change strictly increases an integer-valued support score.
+    # This is a deterministic local optimization, not a global optimum guarantee.
+    while True:
+        changed = False
+        for u in nodes:
+            if u in anchors:
+                continue
+            gain = sum(-weight if flips[u] == flips[v] else weight
+                       for v, weight in neighbors[u])
+            if gain > 0:
+                flips[u] = not flips[u]
+                changed = True
+        if not changed:
+            break
+    return ({c.uid: flips["reference", c.uid] for c in reference.contigs},
+            {c.uid: flips["query", c.uid] for c in query.contigs})
+
+
 def place_contigs(reference, query, alignments):
+    ref_flips, flips = joint_orientations(reference, query, alignments)
+    reference_layout = make_layout(reference, flips=ref_flips)
     groups = defaultdict(lambda: defaultdict(list))
     for alignment in alignments:
         groups[alignment.qid][alignment.rid].append(alignment)
     ranks = {c.uid: i for i, c in enumerate(reference.contigs)}
-    rows, sort_keys, flips = {}, {}, {}
+    rows, sort_keys = {}, {}
     for index, contig in enumerate(query.contigs):
         by_ref = groups[contig.uid]
         if not by_ref:
@@ -218,20 +300,22 @@ def place_contigs(reference, query, alignments):
         hits = by_ref[rid]
         plus = union_length(a.qinterval for a in hits if a.forward)
         minus = union_length(a.qinterval for a in hits if not a.forward)
-        flip = minus > plus
-        flips[contig.uid] = flip
-        agreeing = [a for a in hits if a.forward != flip]
-        anchor = weighted_median([((a.rs + a.re) / 2, abs(a.qe - a.qs) + 1)
-                                  for a in agreeing])
+        flip = flips[contig.uid]
+        same_strand = ref_flips[rid] == flip
+        agreeing = [a for a in hits if a.forward == same_strand] or hits
+        ref_length = reference_layout[rid][1]
+        anchors = [((ref_length + 1 - (a.rs + a.re) / 2) if ref_flips[rid]
+                    else (a.rs + a.re) / 2, abs(a.qe - a.qs) + 1) for a in agreeing]
+        anchor = weighted_median(anchors)
         ref_share = support[rid] / sum(support.values())
-        orientation_share = max(plus, minus) / (plus + minus)
+        orientation_share = (plus if same_strand else minus) / (plus + minus)
         covered = union_length(a.qinterval for hits in by_ref.values() for a in hits)
         status = "ambiguous" if min(ref_share, orientation_share) < 0.6 else "placed"
         rows[contig.uid] = [rid, anchor, "-" if flip else "+", covered,
                             ref_share, orientation_share, status]
         sort_keys[contig.uid] = (0, ranks[rid], anchor, index)
     order = sorted(rows, key=lambda cid: sort_keys[cid])
-    return make_layout(query, order, flips), rows
+    return reference_layout, make_layout(query, order, flips), rows
 
 
 def parse_coords(path, reference, query):
@@ -400,7 +484,7 @@ def run_pair(a, b, out, tools, args, signature, nucmer_threads):
                 folder / "commands.log", folder / "coords.tsv")
         mark_done(folder, signature, files)
     alignments = parse_coords(folder / "coords.tsv", reference, query)
-    layout, placements = place_contigs(reference, query, alignments)
+    reference_layout, layout, placements = place_contigs(reference, query, alignments)
     ref_by_id = {c.uid: c.name for c in reference.contigs}
     qry_by_id = {c.uid: c for c in query.contigs}
     rows = []
@@ -421,18 +505,26 @@ def run_pair(a, b, out, tools, args, signature, nucmer_threads):
               "primary_reference_support_share", "orientation_support_share", "placement_status",
               "display_start_0based", "display_end_exclusive"], rows)
     write_tsv(folder / "reference_contig_order.tsv", ["rank", "normalized_contig_id",
-              "original_contig_id", "display_start_0based", "display_end_exclusive"],
-              ([i, c.uid, c.name, off, off + length]
-               for i, (c, (off, length, _)) in enumerate(
-                   zip(reference.contigs, make_layout(reference).values()), 1)))
+              "original_contig_id", "display_start_0based", "display_end_exclusive", "strand"],
+              ([i, c.uid, c.name, off, off + length, "-" if flip else "+"]
+               for i, (c, (off, length, flip)) in enumerate(
+                   zip(reference.contigs, reference_layout.values()), 1)))
+    with (folder / "reference_reoriented.fna").open("w") as handle:
+        for c in reference.contigs:
+            flip = reference_layout[c.uid][2]
+            sequence = c.sequence.translate(COMPLEMENT)[::-1] if flip else c.sequence
+            handle.write(f">{c.header} [genome_compare_strand={'-' if flip else '+'}]\n")
+            handle.write("\n".join(textwrap.wrap(sequence, 80)) + "\n")
     summary = [a.name, b.name, reference.name, query.name, len(alignments),
                fmt(aligned_fraction(alignments, "reference", reference)),
                fmt(aligned_fraction(alignments, "query", query)),
                sum(p[-1] == "placed" for p in placements.values()),
                sum(p[-1] == "ambiguous" for p in placements.values()),
-               sum(p[-1] == "unmapped" for p in placements.values()), folder.relative_to(out).as_posix()]
+               sum(p[-1] == "unmapped" for p in placements.values()), folder.relative_to(out).as_posix(),
+               sum(entry[2] for entry in reference_layout.values()),
+               sum(entry[2] for entry in layout.values())]
     return {"a": a, "b": b, "reference": reference, "query": query, "alignments": alignments,
-            "layout": layout, "folder": folder, "summary": summary}
+            "reference_layout": reference_layout, "layout": layout, "folder": folder, "summary": summary}
 
 
 def boundary_coords(start, end):
@@ -451,7 +543,7 @@ def transform(start, end, entry):
 def draw_pair(ax, pair, reordered, transpose=False, small=False):
     from matplotlib.collections import LineCollection
     reference, query = pair["reference"], pair["query"]
-    rl = make_layout(reference)
+    rl = pair["reference_layout"] if reordered else make_layout(reference)
     ql = pair["layout"] if reordered else make_layout(query)
     forward, reverse = [], []
     for a in pair["alignments"]:
@@ -560,7 +652,7 @@ def plot_matrices(genomes, pairs, out, args):
                     ax.set_title(textwrap.fill(col.name, 25), fontsize=8, pad=8)
                 if j == 0:
                     ax.set_ylabel(textwrap.fill(row.name, 25), fontsize=8)
-        title = "Nucmer: contigs reordered and oriented" if reordered else "Nucmer: original contig order"
+        title = "Nucmer: contigs oriented on both axes" if reordered else "Nucmer: original contig order"
         fig.suptitle(title, y=0.985, fontsize=14)
         fig.legend(handles=legend, loc="upper center", bbox_to_anchor=(0.5, 0.96),
                    ncol=2, frameon=False, fontsize=8)
@@ -586,7 +678,7 @@ def plot_matrices(genomes, pairs, out, args):
         fig, axes = plt.subplots(1, 2, figsize=(12, 5))
         for ax, reordered in zip(axes, (False, True)):
             draw_pair(ax, pair, reordered)
-            ax.set_title("Original order and orientation" if not reordered else "Reordered and oriented")
+            ax.set_title("Original order and orientation" if not reordered else "Both axes oriented; query reordered")
         fig.suptitle(f"Reference: {pair['reference'].name} | Query: {pair['query'].name}", fontsize=11)
         fig.legend(handles=legend, loc="lower center", ncol=2, frameon=False, fontsize=8)
         fig.tight_layout(rect=(0, 0.07, 1, 0.94))
@@ -621,7 +713,9 @@ NA means no estimate. Self comparisons are set to 100%. See the fragment fractio
 <figure><img src="ani_heatmap.png" alt="ANI heatmap"></figure>
 <h2>Nucmer: reordered contigs</h2><p>x = column genome; y = row genome.
 The less fragmented genome is the reference for each pair. Its contig order stays fixed.
-The other genome's whole contigs are ordered and reverse complemented as needed.
+Whole contigs on either axis can be reverse complemented, and query contigs are ordered
+against the oriented reference. Joint orientation follows aligned-base support; conflicting
+blocks and inversions within contigs can remain reverse oriented.
 Grey lines mark contig boundaries. Blue and orange show forward and reverse alignments
 in the displayed orientation. Each line represents an alignment block.</p>
 <p>Ordering is inferred separately for each pair and can obscure rearrangements between contigs.
@@ -703,7 +797,7 @@ def main(argv=None):
         if max(len(c.sequence) for c in g.contigs) < args.frag_len:
             say(f"Note: {g.name}: no contig reaches the FastANI fragment length ({args.frag_len:,} bp).")
     analysis_keys = ("min_identity", "min_length", "min_match", "min_cluster", "maxmatch", "frag_len", "min_fraction")
-    manifest = {"script_version": VERSION, "tools": tools, "versions": versions,
+    manifest = {"tools": tools, "versions": versions,
                 "analysis": {key: getattr(args, key) for key in analysis_keys},
                 "inputs": [{"name": g.name, "sha256": sha256(g.source)} for g in genomes]}
     signature = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
@@ -711,10 +805,15 @@ def main(argv=None):
         if not (out / "run.json").exists():
             raise ValueError("--resume requires an existing run.json in the output folder.")
         previous = json.loads((out / "run.json").read_text())
-        if previous.get("signature") != signature:
+        if (previous.get("script_version") not in COMPATIBLE_ALIGNMENT_VERSIONS
+                or any(previous.get(key) != value for key, value in manifest.items())
+                or not isinstance(previous.get("signature"), str)):
             raise ValueError("Inputs, analysis settings, or tools changed. Use a new output folder.")
+        # Version 1.0.0 included the rendering version in its cache signature.
+        # Keep that verified alignment signature when upgrading only the layout.
+        signature = previous["signature"]
     out.mkdir(parents=True, exist_ok=True)
-    write_json(out / "run.json", {"signature": signature, **manifest,
+    write_json(out / "run.json", {"signature": signature, "script_version": VERSION, **manifest,
                "updated_utc": datetime.now(timezone.utc).isoformat(),
                "command": sys.argv, "threads": args.threads, "jobs": args.jobs})
     prepare_inputs(genomes, out)
@@ -738,7 +837,8 @@ def main(argv=None):
     pairs.sort(key=lambda p: (p["a"].uid, p["b"].uid))
     write_tsv(out / "pairwise_summary.tsv", ["genome_a", "genome_b", "reference", "query",
               "retained_alignment_blocks", "reference_aligned_fraction", "query_aligned_fraction",
-              "query_contigs_placed", "query_contigs_ambiguous", "query_contigs_unmapped", "pair_folder"],
+              "query_contigs_placed", "query_contigs_ambiguous", "query_contigs_unmapped", "pair_folder",
+              "reference_contigs_flipped", "query_contigs_flipped"],
               (p["summary"] for p in pairs))
     say("Drawing matrices and individual dotplots...")
     regions = plot_matrices(genomes, pairs, out, args)
